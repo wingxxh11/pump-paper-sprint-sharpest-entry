@@ -378,8 +378,11 @@ await runBot({
       if (amount < MIN_BUY) continue;
       if (slots <= 0) {
         // Slot pressure: a waiting core candidate may displace the
-        // weakest probe (never a core position, never a runner).
-        if (tier !== 'core') continue;
+        // weakest probe (never a runner). A scout candidate may do
+        // the same only while guardrail pacing is active (coin
+        // count short late in the window).
+        const pacing = tradedCoins.size < 22 && state.seq >= 20000;
+        if (tier !== 'core' && !pacing) continue;
         let weakest: { mint: string; ratio: number } | null = null;
         for (const [hm, h] of held) {
           if (h.tier !== 'probe' || sellPending.has(hm)) continue;
@@ -394,10 +397,10 @@ await runBot({
         }
         if (weakest === null) {
           // No probe to displace: a stagnant core position may be
-          // displaced instead — 60+ trades since entry, still under
+          // displaced instead — 40+ trades since entry, still under
           // 1.1x, and no net flow since entry. A slow-burn winner
           // recovers its flow within the first dozen trades, so a
-          // position with no flow after 60 trades is not one.
+          // position with no flow after 40 trades is not one.
           for (const [hm, h] of held) {
             if (h.tier !== 'core' || sellPending.has(hm)) continue;
             const hc = state.curves.get(hm);
@@ -409,7 +412,7 @@ await runBot({
             const hw = watch.get(hm);
             const ts = (hw?.trades ?? 0) - h.tradesAtEntry;
             const flowSince = (hw?.netFlow ?? 0n) - h.flowAtEntry;
-            if (ts < 60 || r >= 1.1 || flowSince > 0n) continue;
+            if (ts < 40 || r >= 1.1 || flowSince > 0n) continue;
             if (weakest === null || r < weakest.ratio) weakest = { mint: hm, ratio: r };
           }
         }
