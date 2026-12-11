@@ -1,19 +1,17 @@
 // Pump.fun 6h paper sprint bot: two-tier early momentum with a
 // loss-cluster streak governor.
 //
-// Design notes (from prior sprint evidence, re-derived here):
-// - Winners in this tape are slow-burn: a coin that eventually runs
-//   often sits flat or underwater for many trades first. Any exit
-//   keyed on elapsed time or on a shallow dip taxes exactly those
-//   winners, so exits here are keyed on peak retracement and on
-//   deep, sustained flow death only.
-// - Entry quality separates by flow persistence: a coin whose
-//   cumulative net SOL flow is still positive after its first
-//   handful of trades, with several distinct buyers, behaves very
-//   differently from one carried by a single wallet. Strong
-//   signatures get a full stake; weak-but-alive signatures get a
-//   quarter stake (enough to clear the 0.01 SOL round-trip
-//   guardrail, small enough that fees cannot dominate).
+// Design notes (separator analysis of the dev window + prior
+// sprint evidence):
+// - The strongest entry separator is "no sell in the first 8-10
+//   trades" (runner rate 0.22 vs 0.11 base). Net flow > 0 separates
+//   nothing. Flat coins (price 1.0-1.3x create) almost never run
+//   and are never bought; coins already >= 1.3x spike and fade, so
+//   they get tight exits that sell into the spike.
+// - Winners among no-sell entrants are slow-burn: they sit in
+//   shallow dips for many trades. Their exits are keyed on peak
+//   retracement and deep sustained underwater only, never on
+//   elapsed time or shallow dips.
 // - Losses cluster: after consecutive losing core exits the core
 //   stake steps down (half, then quarter) until a core win resets
 //   it. This caps drawdown in dead stretches without stopping
@@ -33,29 +31,46 @@ import {
 const SOL = LAMPORTS_PER_SOL;
 
 // Stakes (lamports).
-const CORE_STAKE = (SOL * 30n) / 100n; // 0.30 SOL
+const CORE_STAKE = (SOL * 35n) / 100n; // 0.35 SOL
+const MOMO_STAKE = (SOL * 20n) / 100n; // 0.20 SOL
 const PROBE_STAKE = (SOL * 5n) / 100n; // 0.05 SOL
 const MIN_BUY = SOL / 100n; // 0.01 SOL guardrail floor
 
-// Entry signature thresholds. Core is flow-led, not price-led:
-// several distinct buyers and a buy-heavy tape in the first trades,
-// entered before the price ratio has run away (latency already
-// chases two slots). Probes are cheap scouts that feed slot
-// throughput and the coin-count guardrail.
-const CORE_MIN_TRADES = 4;
+// Entry tiers, from a separator analysis of the dev window
+// (runner = reaches 2.5x after the entry point; base rate ~0.11):
+// - CORE: no sell in the first 8+ trades (runner 0.22 at 10 trades,
+//   the strongest single separator) with at least 3 buyers. These
+//   are held dip-tolerant: their winners are slow-burn.
+// - MOMENTUM: price already >= 1.3x create by trades 6-14 with 4+
+//   buyers (runner ~0.15, but mean final ratio < 0.8: they spike
+//   and fade, so exits sell into the spike).
+// - Flat coins (price 1.0-1.3x create) almost never run (0.04-0.06)
+//   and are never bought. Net flow > 0 separates nothing (every
+//   coin alive at 8 trades has it), so it is not a condition.
+// - PROBE: no sell by 5 trades, small stake, feeds the 20-coin
+//   guardrail and slot throughput.
+const CORE_MIN_TRADES = 8;
 const CORE_MIN_BUYERS = 3;
-const CORE_MIN_BUY_SHARE = 0.65;
-const CORE_MIN_PRICE_RATIO = 1.0;
+const CORE_MIN_PRICE_RATIO = 1.05;
+const MOMO_MIN_TRADES = 6;
+const MOMO_MAX_TRADES = 14;
+const MOMO_MIN_BUYERS = 4;
+const MOMO_MIN_PRICE_RATIO = 1.3;
 const PROBE_MIN_TRADES = 5;
 const PROBE_MIN_BUYERS = 2;
-const DECIDE_BY_TRADES = 60; // stop considering a coin after this many trades
+const DECIDE_BY_TRADES = 30; // stop considering a coin after this many trades
 
-// Exit thresholds.
-const TP1_RATIO = 2.5; // sell half
-const TRAIL_ARM_RATIO = 2.0; // trail arms once peak >= 2x entry
-const TRAIL_KEEP = 0.55; // sell all at 55% of peak once armed
-const DEATH_PRICE_RATIO = 0.55; // deep underwater ...
-const DEATH_MIN_TRADES = 20; // ... sustained over this many trades since entry
+// Exit thresholds per tier.
+const CORE_TP1_RATIO = 2.5;
+const CORE_TRAIL_ARM = 2.0;
+const CORE_TRAIL_KEEP = 0.55;
+const CORE_DEATH_RATIO = 0.5;
+const CORE_DEATH_TRADES = 25;
+const MOMO_TP1_RATIO = 1.8;
+const MOMO_TRAIL_ARM = 1.5;
+const MOMO_TRAIL_KEEP = 0.7;
+const MOMO_DEATH_RATIO = 0.7;
+const MOMO_DEATH_TRADES = 12;
 
 const BUY_SLIPPAGE_BPS = 5000;
 const SELL_SLIPPAGE_BPS = 5000;
@@ -71,8 +86,10 @@ interface CoinWatch {
   decided: boolean;
 }
 
+type Tier = 'core' | 'momo' | 'probe';
+
 interface Held {
-  tier: 'core' | 'probe';
+  tier: Tier;
   entryPrice: number;
   peakPrice: number;
   tradesAtEntry: number;
@@ -82,7 +99,7 @@ interface Held {
 
 const watch = new Map<string, CoinWatch>();
 const held = new Map<string, Held>();
-const pendingTier = new Map<string, 'core' | 'probe'>();
+const pendingTier = new Map<string, Tier>();
 
 // Streak governor state: consecutive losing core exits.
 let coreLossStreak = 0;
@@ -212,24 +229,25 @@ await runBot({
       const w = watch.get(mint);
       const tradesSince = (w?.trades ?? 0) - h.tradesAtEntry;
 
+      // Per-tier exit rules. Core (no-sell entrants) is dip-tolerant:
+      // its winners sit in shallow dips for many trades. Momentum
+      // entrants spike and fade, so their ladder and trail are tight.
+      // Probes rotate fast to feed slot throughput.
+      const tp1 = h.tier === 'momo' ? MOMO_TP1_RATIO : CORE_TP1_RATIO;
+      const trailArm = h.tier === 'momo' ? MOMO_TRAIL_ARM : CORE_TRAIL_ARM;
+      const trailKeep = h.tier === 'momo' ? MOMO_TRAIL_KEEP : CORE_TRAIL_KEEP;
+      const deathRatio = h.tier === 'momo' ? MOMO_DEATH_RATIO : CORE_DEATH_RATIO;
+      const deathTrades = h.tier === 'momo' ? MOMO_DEATH_TRADES : CORE_DEATH_TRADES;
+
       let sellAll = false;
       let sellHalf = false;
-      if (!h.soldHalf && ratio >= TP1_RATIO) {
+      if (!h.soldHalf && ratio >= tp1) {
         sellHalf = true;
-      } else if (peakRatio >= TRAIL_ARM_RATIO && p <= h.peakPrice * TRAIL_KEEP) {
+      } else if (peakRatio >= trailArm && p <= h.peakPrice * trailKeep) {
         sellAll = true;
-      } else if (ratio <= DEATH_PRICE_RATIO && tradesSince >= DEATH_MIN_TRADES) {
-        // Deep and sustained underwater: this is not the shallow dip
-        // a slow-burn winner sits in, it is a dead coin occupying a
-        // slot. Cumulative flow since create is the wrong gauge here
-        // (it stays positive on old buys); price vs entry sustained
-        // over 20 trades is the death signature.
+      } else if (ratio <= deathRatio && tradesSince >= deathTrades) {
         sellAll = true;
       } else if (h.tier === 'probe' && tradesSince >= 12 && ratio < 0.95) {
-        // Probes are cheap scouts: a probe still underwater after 15
-        // trades frees its slot for a fresher coin. Core positions
-        // keep full dip tolerance; only probes rotate fast. Slot
-        // throughput is what feeds the 20-coin guardrail.
         sellAll = true;
       }
 
@@ -274,12 +292,10 @@ await runBot({
           if (state.maxBuyLamports(mint) < MIN_BUY) continue;
           const p = priceOf(curve.virtual_quote_reserves, curve.virtual_token_reserves);
           const priceRatio = w.createPrice > 0 ? p / w.createPrice : 0;
-          const buyShare = w.trades > 0 ? w.buys / w.trades : 0;
           if (
             w.trades >= CORE_MIN_TRADES &&
-            w.netFlow > 0n &&
+            w.sells === 0 &&
             w.buyers.size >= CORE_MIN_BUYERS &&
-            buyShare >= CORE_MIN_BUY_SHARE &&
             priceRatio >= CORE_MIN_PRICE_RATIO
           ) {
             coreWaiting = true;
@@ -343,28 +359,34 @@ await runBot({
       if (cap < MIN_BUY) continue;
       const p = priceOf(curve.virtual_quote_reserves, curve.virtual_token_reserves);
       const priceRatio = w.createPrice > 0 ? p / w.createPrice : 0;
-      const buyShare = w.trades > 0 ? w.buys / w.trades : 0;
 
-      let tier: 'core' | 'probe' | null = null;
+      let tier: Tier | null = null;
       if (
         w.trades >= CORE_MIN_TRADES &&
-        w.netFlow > 0n &&
+        w.sells === 0 &&
         w.buyers.size >= CORE_MIN_BUYERS &&
-        buyShare >= CORE_MIN_BUY_SHARE &&
         priceRatio >= CORE_MIN_PRICE_RATIO
       ) {
         tier = 'core';
       } else if (
+        w.trades >= MOMO_MIN_TRADES &&
+        w.trades <= MOMO_MAX_TRADES &&
+        w.buyers.size >= MOMO_MIN_BUYERS &&
+        priceRatio >= MOMO_MIN_PRICE_RATIO
+      ) {
+        tier = 'momo';
+      } else if (
         w.trades >= PROBE_MIN_TRADES &&
-        w.netFlow > 0n &&
+        w.sells === 0 &&
         w.buyers.size >= PROBE_MIN_BUYERS &&
-        priceRatio >= 0.98
+        priceRatio >= CORE_MIN_PRICE_RATIO
       ) {
         tier = 'probe';
       }
       if (tier === null) continue;
 
-      const stake = tier === 'core' ? coreStakeNow() : PROBE_STAKE;
+      const stake =
+        tier === 'core' ? coreStakeNow() : tier === 'momo' ? MOMO_STAKE : PROBE_STAKE;
       const amount = cap < stake ? cap : stake;
       // Do not mark decided until an order actually goes out: a coin
       // whose size cap is still under the floor this batch may clear
