@@ -42,7 +42,7 @@ const CORE_MIN_TRADES = 5;
 const CORE_MIN_BUYERS = 2;
 const CORE_MIN_BUY_SHARE = 0.55;
 const CORE_MIN_PRICE_RATIO = 1.02;
-const PROBE_MIN_TRADES = 8;
+const PROBE_MIN_TRADES = 5;
 const PROBE_MIN_BUYERS = 2;
 const DECIDE_BY_TRADES = 60; // stop considering a coin after this many trades
 
@@ -50,10 +50,10 @@ const DECIDE_BY_TRADES = 60; // stop considering a coin after this many trades
 const TP1_RATIO = 2.5; // sell half
 const TRAIL_ARM_RATIO = 2.0; // trail arms once peak >= 2x entry
 const TRAIL_KEEP = 0.55; // sell all at 55% of peak once armed
-const DEATH_PRICE_RATIO = 0.5; // flow-death needs price under half of entry
-const DEATH_MIN_TRADES = 15; // ... and at least this many trades since entry
+const DEATH_PRICE_RATIO = 0.55; // deep underwater ...
+const DEATH_MIN_TRADES = 20; // ... sustained over this many trades since entry
 
-const BUY_SLIPPAGE_BPS = 3000;
+const BUY_SLIPPAGE_BPS = 5000;
 const SELL_SLIPPAGE_BPS = 5000;
 
 interface CoinWatch {
@@ -186,12 +186,20 @@ await runBot({
     // (Simplified: streak updates on full-exit decisions below using
     // entry vs exit price sign.)
 
+    // Mints with a sell already in flight: never stack a second sell
+    // on the same position before the first fill lands.
+    const sellPending = new Set<string>();
+    for (const p of state.pending.values()) {
+      if (p.order.side === 'sell') sellPending.add(p.order.mint);
+    }
+
     // ---- exits
     for (const [mint, h] of held) {
       const curve = state.curves.get(mint);
       const pos = state.positions.get(mint);
       if (curve === undefined || pos === undefined || pos.token_amount === 0n) continue;
       if (curve.complete) continue; // harness closes it
+      if (sellPending.has(mint)) continue;
       const p = priceOf(curve.virtual_quote_reserves, curve.virtual_token_reserves);
       if (p > h.peakPrice) h.peakPrice = p;
       if (h.entryPrice <= 0) continue;
@@ -206,17 +214,18 @@ await runBot({
         sellHalf = true;
       } else if (peakRatio >= TRAIL_ARM_RATIO && p <= h.peakPrice * TRAIL_KEEP) {
         sellAll = true;
-      } else if (
-        ratio <= DEATH_PRICE_RATIO &&
-        tradesSince >= DEATH_MIN_TRADES &&
-        w !== undefined &&
-        w.netFlow < 0n
-      ) {
+      } else if (ratio <= DEATH_PRICE_RATIO && tradesSince >= DEATH_MIN_TRADES) {
+        // Deep and sustained underwater: this is not the shallow dip
+        // a slow-burn winner sits in, it is a dead coin occupying a
+        // slot. Cumulative flow since create is the wrong gauge here
+        // (it stays positive on old buys); price vs entry sustained
+        // over 20 trades is the death signature.
         sellAll = true;
-      } else if (h.tier === 'probe' && tradesSince >= 30 && ratio < 0.8) {
-        // Probes are cheap scouts: a probe still underwater after 30
+      } else if (h.tier === 'probe' && tradesSince >= 15 && ratio < 0.9) {
+        // Probes are cheap scouts: a probe still underwater after 15
         // trades frees its slot for a fresher coin. Core positions
-        // keep full dip tolerance; only probes rotate.
+        // keep full dip tolerance; only probes rotate fast. Slot
+        // throughput is what feeds the 20-coin guardrail.
         sellAll = true;
       }
 
@@ -238,6 +247,71 @@ await runBot({
         if (h.tier === 'core') {
           if (ratio < 1.0) coreLossStreak += 1;
           else coreLossStreak = 0;
+        }
+      }
+    }
+
+    // ---- slot-pressure recycling
+    // Five slots and patient exits starve throughput: held coins that
+    // neither run nor die block every fresh candidate, and the
+    // 20-coin guardrail fails. Recycling fires only under pressure:
+    // when no slot is free and a fresh core candidate is waiting, the
+    // weakest held position (lowest price ratio, still under water
+    // or barely above entry after 25+ trades) is sold to make room.
+    // When slots are free, dip tolerance is untouched.
+    {
+      const slotsNow = caps.max_open_positions - state.committedPositionCount();
+      if (slotsNow <= 0 && sells.length < caps.max_orders_per_batch) {
+        let coreWaiting = false;
+        for (const [mint, w] of watch) {
+          if (w.decided || held.has(mint) || w.trades > DECIDE_BY_TRADES) continue;
+          const curve = state.curves.get(mint);
+          if (curve === undefined || curve.complete) continue;
+          if (state.maxBuyLamports(mint) < MIN_BUY) continue;
+          const p = priceOf(curve.virtual_quote_reserves, curve.virtual_token_reserves);
+          const priceRatio = w.createPrice > 0 ? p / w.createPrice : 0;
+          const buyShare = w.trades > 0 ? w.buys / w.trades : 0;
+          if (
+            w.trades >= CORE_MIN_TRADES &&
+            w.netFlow > 0n &&
+            w.buyers.size >= CORE_MIN_BUYERS &&
+            buyShare >= CORE_MIN_BUY_SHARE &&
+            priceRatio >= CORE_MIN_PRICE_RATIO
+          ) {
+            coreWaiting = true;
+            break;
+          }
+        }
+        if (coreWaiting) {
+          let weakest: { mint: string; ratio: number } | null = null;
+          for (const [mint, h] of held) {
+            if (sellPending.has(mint)) continue;
+            const curve = state.curves.get(mint);
+            const pos = state.positions.get(mint);
+            if (curve === undefined || pos === undefined || pos.token_amount === 0n) continue;
+            if (curve.complete || h.entryPrice <= 0) continue;
+            const p = priceOf(curve.virtual_quote_reserves, curve.virtual_token_reserves);
+            const ratio = p / h.entryPrice;
+            const tradesSince = (watch.get(mint)?.trades ?? 0) - h.tradesAtEntry;
+            if (tradesSince < 25 || ratio >= 1.05) continue;
+            if (weakest === null || ratio < weakest.ratio) weakest = { mint, ratio };
+          }
+          if (weakest !== null) {
+            const pos = state.positions.get(weakest.mint);
+            if (pos !== undefined && pos.token_amount > 0n) {
+              sells.push({
+                side: 'sell',
+                mint: weakest.mint,
+                token_amount: pos.token_amount,
+                max_slippage_bps: SELL_SLIPPAGE_BPS,
+              });
+              const h = held.get(weakest.mint);
+              if (h !== undefined && h.tier === 'core') {
+                if (weakest.ratio < 1.0) coreLossStreak += 1;
+                else coreLossStreak = 0;
+              }
+            }
+          }
         }
       }
     }
