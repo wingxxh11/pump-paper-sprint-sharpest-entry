@@ -76,7 +76,7 @@ const SELL_SLIPPAGE_BPS = 5000;
 const ADD_MIN_RATIO = 1.35; // price vs entry
 const ADD_MIN_FLOW = (SOL * 50n) / 100n; // net SOL flow since entry
 const ADD_MAX_COUNT = 5;
-const ADD_MAX_COST = (SOL * 70n) / 100n; // 0.7 SOL total cost cap
+const ADD_MAX_COST = (SOL * 50n) / 100n; // 0.5 SOL total cost cap
 
 interface CoinWatch {
   createdSlot: number;
@@ -120,8 +120,12 @@ function priceOf(vq: bigint, vt: bigint): number {
 }
 
 function coreStakeNow(): bigint {
-  if (coreLossStreak >= 3) return CORE_STAKE / 4n;
-  if (coreLossStreak >= 2) return CORE_STAKE / 2n;
+  // Losses cluster in dead stretches: step down after the first
+  // losing core exit, not the second. The governor's job is to
+  // keep carrier-less windows cheap; winners re-size through
+  // pyramiding tranches regardless of the initial stake.
+  if (coreLossStreak >= 2) return CORE_STAKE / 4n;
+  if (coreLossStreak >= 1) return CORE_STAKE / 2n;
   return CORE_STAKE;
 }
 
@@ -253,10 +257,9 @@ await runBot({
         sellHalf = true;
       } else if (peakRatio >= TRAIL_ARM_RATIO && p <= h.peakPrice * TRAIL_KEEP) {
         sellAll = true;
-      } else if (ratio <= 0.5 && tradesSince >= 25) {
-        // Deep sustained underwater is death. The bar sits at half
-        // of entry: slow-burn winners dip shallowly, they do not
-        // halve and stay there for 25 trades.
+      } else if (ratio <= 0.55 && tradesSince >= 20) {
+        // Deep sustained underwater is death. Slow-burn winners dip
+        // shallowly; a coin under 0.55x for 20 trades is not one.
         sellAll = true;
       } else if (
         h.tier === 'probe' &&
