@@ -70,9 +70,9 @@ const SELL_SLIPPAGE_BPS = 5000;
 // entry): a coin that merely spiked to 1.3x and faded must not
 // collect tranches on the way down.
 const ADD_MIN_RATIO = 1.35; // price vs entry
-const ADD_MIN_FLOW = (SOL * 20n) / 100n; // net SOL flow since entry
+const ADD_MIN_FLOW = (SOL * 50n) / 100n; // net SOL flow since entry
 const ADD_MAX_COUNT = 3;
-const ADD_MAX_COST = (SOL * 90n) / 100n; // 0.9 SOL total cost cap
+const ADD_MAX_COST = (SOL * 60n) / 100n; // 0.6 SOL total cost cap
 
 interface CoinWatch {
   createdSlot: number;
@@ -243,17 +243,10 @@ await runBot({
         sellHalf = true;
       } else if (peakRatio >= TRAIL_ARM_RATIO && p <= h.peakPrice * TRAIL_KEEP) {
         sellAll = true;
-      } else if (ratio <= 0.55 && tradesSince >= 20) {
-        // Deep sustained underwater is death; cumulative flow since
-        // create is the wrong gauge (it stays positive on old buys
-        // long after the coin is dead).
-        sellAll = true;
-      } else if (h.tier === 'core' && tradesSince >= 60 && ratio < 1.1) {
-        // Core stagnation: a core position that has had 60 trades
-        // since entry and still has not run is occupying a slot a
-        // fresh candidate needs. The slow-burn winners this bot is
-        // built to hold recover their flow within the first dozen
-        // trades; 60 flat trades is a different animal.
+      } else if (ratio <= 0.5 && tradesSince >= 25) {
+        // Deep sustained underwater is death. The bar sits at half
+        // of entry: slow-burn winners dip shallowly, they do not
+        // halve and stay there for 25 trades.
         sellAll = true;
       } else if (
         h.tier === 'probe' &&
@@ -376,6 +369,27 @@ await runBot({
           const r = hp2 / h.entryPrice;
           if (r >= 1.05) continue;
           if (weakest === null || r < weakest.ratio) weakest = { mint: hm, ratio: r };
+        }
+        if (weakest === null) {
+          // No probe to displace: a stagnant core position may be
+          // displaced instead — 60+ trades since entry, still under
+          // 1.1x, and no net flow since entry. A slow-burn winner
+          // recovers its flow within the first dozen trades, so a
+          // position with no flow after 60 trades is not one.
+          for (const [hm, h] of held) {
+            if (h.tier !== 'core' || sellPending.has(hm)) continue;
+            const hc = state.curves.get(hm);
+            const hp = state.positions.get(hm);
+            if (hc === undefined || hp === undefined || hp.token_amount === 0n) continue;
+            if (hc.complete || h.entryPrice <= 0) continue;
+            const hp2 = priceOf(hc.virtual_quote_reserves, hc.virtual_token_reserves);
+            const r = hp2 / h.entryPrice;
+            const hw = watch.get(hm);
+            const ts = (hw?.trades ?? 0) - h.tradesAtEntry;
+            const flowSince = (hw?.netFlow ?? 0n) - h.flowAtEntry;
+            if (ts < 60 || r >= 1.1 || flowSince > 0n) continue;
+            if (weakest === null || r < weakest.ratio) weakest = { mint: hm, ratio: r };
+          }
         }
         if (weakest === null) continue;
         const wp = state.positions.get(weakest.mint);
