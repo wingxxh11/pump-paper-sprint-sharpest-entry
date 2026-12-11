@@ -42,7 +42,7 @@ const SOL = LAMPORTS_PER_SOL;
 
 // Stakes (lamports).
 const CORE_STAKE = (SOL * 30n) / 100n; // 0.30 SOL
-const PROBE_STAKE = (SOL * 75n) / 1000n; // 0.075 SOL
+const PROBE_STAKE = (SOL * 2n) / 100n; // 0.02 SOL scout stake
 const MIN_BUY = SOL / 100n; // 0.01 SOL guardrail floor
 
 // Entry signature thresholds.
@@ -50,7 +50,7 @@ const CORE_MIN_TRADES = 6;
 const CORE_MIN_BUYERS = 3;
 const CORE_MIN_BUY_SHARE = 0.6;
 const CORE_MIN_PRICE_RATIO = 1.05;
-const PROBE_MIN_TRADES = 10;
+const PROBE_MIN_TRADES = 4;
 const PROBE_MIN_BUYERS = 2;
 const DECIDE_BY_TRADES = 40; // stop considering a coin after this many trades
 
@@ -65,7 +65,11 @@ const BUY_SLIPPAGE_BPS = 5000;
 const SELL_SLIPPAGE_BPS = 5000;
 
 // Pyramiding: add tranches to a core position that is confirming.
-const ADD_MIN_RATIO = 1.3; // price vs entry
+// The add bar is deliberately high (1.45x plus real flow since
+// entry): a coin that merely spiked to 1.3x and faded must not
+// collect tranches on the way down.
+const ADD_MIN_RATIO = 1.45; // price vs entry
+const ADD_MIN_FLOW = (SOL * 30n) / 100n; // net SOL flow since entry
 const ADD_MAX_COUNT = 3;
 const ADD_MAX_COST = (SOL * 90n) / 100n; // 0.9 SOL total cost cap
 
@@ -243,9 +247,11 @@ await runBot({
         w.netFlow < 0n
       ) {
         sellAll = true;
-      } else if (h.tier === 'probe' && tradesSince >= 12 && ratio < 0.95) {
-        // Probes rotate fast: slot throughput feeds the 20-coin
-        // guardrail, and a probe's job is scouting, not holding.
+      } else if (h.tier === 'probe' && tradesSince >= 10 && ratio < 1.2) {
+        // Scouts rotate fast: slot throughput feeds the 20-coin
+        // guardrail, and a scout's job is scouting, not holding. A
+        // scout at >= 1.2x has found something real and rides the
+        // core exit ladder instead.
         sellAll = true;
       }
 
@@ -282,7 +288,7 @@ await runBot({
       const p = priceOf(curve.virtual_quote_reserves, curve.virtual_token_reserves);
       if (p / h.entryPrice < ADD_MIN_RATIO) continue;
       const w = watch.get(mint);
-      if (w === undefined || w.netFlow <= h.flowAtEntry) continue;
+      if (w === undefined || w.netFlow - h.flowAtEntry < ADD_MIN_FLOW) continue;
       const cap = state.maxBuyLamports(mint);
       const room = ADD_MAX_COST - h.cost;
       const stake = coreStakeNow();
@@ -300,9 +306,11 @@ await runBot({
       free -= amount + tx;
     }
 
-    // ---- entries
+    // ---- entries (two passes: core candidates claim slots before
+    // scouts, so a scout never takes the last slot ahead of a core
+    // candidate later in the iteration order)
     let slots = caps.max_open_positions - state.committedPositionCount();
-    // Sells in this reply free their slots only next batch; keep it simple.
+    for (const pass of ['core', 'probe'] as const) {
     for (const [mint, w] of watch) {
       if (w.decided || held.has(mint)) continue;
       if (w.trades > DECIDE_BY_TRADES) {
@@ -330,11 +338,11 @@ await runBot({
         w.trades >= PROBE_MIN_TRADES &&
         w.netFlow > 0n &&
         w.buyers.size >= PROBE_MIN_BUYERS &&
-        priceRatio >= 1.0
+        priceRatio >= 1.02
       ) {
         tier = 'probe';
       }
-      if (tier === null) continue;
+      if (tier === null || tier !== pass) continue;
 
       const stake = tier === 'core' ? coreStakeNow() : PROBE_STAKE;
       const amount = cap < stake ? cap : stake;
@@ -383,6 +391,7 @@ await runBot({
       slots -= 1;
       // Remember the intended tier for when the fill lands.
       pendingTier.set(mint, tier);
+    }
     }
 
     return [...sells, ...buys];
