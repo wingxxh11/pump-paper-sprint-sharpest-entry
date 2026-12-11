@@ -34,14 +34,18 @@ const SOL = LAMPORTS_PER_SOL;
 
 // Stakes (lamports).
 const CORE_STAKE = (SOL * 30n) / 100n; // 0.30 SOL
-const PROBE_STAKE = (SOL * 75n) / 1000n; // 0.075 SOL
+const PROBE_STAKE = (SOL * 5n) / 100n; // 0.05 SOL
 const MIN_BUY = SOL / 100n; // 0.01 SOL guardrail floor
 
-// Entry signature thresholds.
-const CORE_MIN_TRADES = 5;
-const CORE_MIN_BUYERS = 2;
-const CORE_MIN_BUY_SHARE = 0.55;
-const CORE_MIN_PRICE_RATIO = 1.02;
+// Entry signature thresholds. Core is flow-led, not price-led:
+// several distinct buyers and a buy-heavy tape in the first trades,
+// entered before the price ratio has run away (latency already
+// chases two slots). Probes are cheap scouts that feed slot
+// throughput and the coin-count guardrail.
+const CORE_MIN_TRADES = 4;
+const CORE_MIN_BUYERS = 3;
+const CORE_MIN_BUY_SHARE = 0.65;
+const CORE_MIN_PRICE_RATIO = 1.0;
 const PROBE_MIN_TRADES = 5;
 const PROBE_MIN_BUYERS = 2;
 const DECIDE_BY_TRADES = 60; // stop considering a coin after this many trades
@@ -221,7 +225,7 @@ await runBot({
         // (it stays positive on old buys); price vs entry sustained
         // over 20 trades is the death signature.
         sellAll = true;
-      } else if (h.tier === 'probe' && tradesSince >= 15 && ratio < 0.9) {
+      } else if (h.tier === 'probe' && tradesSince >= 12 && ratio < 0.95) {
         // Probes are cheap scouts: a probe still underwater after 15
         // trades frees its slot for a fresher coin. Core positions
         // keep full dip tolerance; only probes rotate fast. Slot
@@ -283,7 +287,12 @@ await runBot({
           }
         }
         if (coreWaiting) {
-          let weakest: { mint: string; ratio: number } | null = null;
+          // Recycle probes first; a core position is recycled only
+          // when no probe candidate exists, and recycling never feeds
+          // the loss streak (it is slot management, not a signal
+          // failure). A probe that has run (ratio >= 1.5) is treated
+          // as core for this purpose: runners are never recycled.
+          let weakest: { mint: string; ratio: number; tier: string } | null = null;
           for (const [mint, h] of held) {
             if (sellPending.has(mint)) continue;
             const curve = state.curves.get(mint);
@@ -294,7 +303,14 @@ await runBot({
             const ratio = p / h.entryPrice;
             const tradesSince = (watch.get(mint)?.trades ?? 0) - h.tradesAtEntry;
             if (tradesSince < 25 || ratio >= 1.05) continue;
-            if (weakest === null || ratio < weakest.ratio) weakest = { mint, ratio };
+            const tier = h.tier === 'probe' && ratio >= 1.5 ? 'core' : h.tier;
+            if (
+              weakest === null ||
+              (tier === 'probe' && weakest.tier === 'core') ||
+              (tier === weakest.tier && ratio < weakest.ratio)
+            ) {
+              weakest = { mint, ratio, tier };
+            }
           }
           if (weakest !== null) {
             const pos = state.positions.get(weakest.mint);
@@ -305,11 +321,6 @@ await runBot({
                 token_amount: pos.token_amount,
                 max_slippage_bps: SELL_SLIPPAGE_BPS,
               });
-              const h = held.get(weakest.mint);
-              if (h !== undefined && h.tier === 'core') {
-                if (weakest.ratio < 1.0) coreLossStreak += 1;
-                else coreLossStreak = 0;
-              }
             }
           }
         }
