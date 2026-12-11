@@ -41,7 +41,11 @@ import {
 const SOL = LAMPORTS_PER_SOL;
 
 // Stakes (lamports).
-const CORE_STAKE = (SOL * 30n) / 100n; // 0.30 SOL
+// Initial core stake is deliberately small: most core entries are
+// not carriers, and their drag must stay tiny. Size comes from
+// pyramiding tranches on confirmed winners, not from the first buy.
+const CORE_STAKE = (SOL * 10n) / 100n; // 0.10 SOL
+const ADD_STAKE = (SOL * 15n) / 100n; // 0.15 SOL per tranche
 const PROBE_STAKE = (SOL * 2n) / 100n; // 0.02 SOL scout stake
 const MIN_BUY = SOL / 100n; // 0.01 SOL guardrail floor
 
@@ -52,7 +56,7 @@ const CORE_MIN_BUY_SHARE = 0.6;
 const CORE_MIN_PRICE_RATIO = 1.05;
 const PROBE_MIN_TRADES = 3;
 const PROBE_MIN_BUYERS = 2;
-const PROBE_MAX_SEQ_AGE = 2500; // batches a scout may sit without running
+const PROBE_MAX_SEQ_AGE = 1800; // batches a scout may sit without running
 const DECIDE_BY_TRADES = 40; // stop considering a coin after this many trades
 
 // Exit thresholds.
@@ -71,8 +75,8 @@ const SELL_SLIPPAGE_BPS = 5000;
 // collect tranches on the way down.
 const ADD_MIN_RATIO = 1.35; // price vs entry
 const ADD_MIN_FLOW = (SOL * 50n) / 100n; // net SOL flow since entry
-const ADD_MAX_COUNT = 3;
-const ADD_MAX_COST = (SOL * 60n) / 100n; // 0.6 SOL total cost cap
+const ADD_MAX_COUNT = 5;
+const ADD_MAX_COST = (SOL * 70n) / 100n; // 0.7 SOL total cost cap
 
 interface CoinWatch {
   createdSlot: number;
@@ -296,7 +300,7 @@ await runBot({
       if (w === undefined || w.netFlow - h.flowAtEntry < ADD_MIN_FLOW) continue;
       const cap = state.maxBuyLamports(mint);
       const room = ADD_MAX_COST - h.cost;
-      const stake = coreStakeNow();
+      const stake = ADD_STAKE;
       let amount = cap < stake ? cap : stake;
       if (amount > room) amount = room;
       if (amount < MIN_BUY) continue;
