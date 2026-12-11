@@ -108,6 +108,11 @@ const pendingTier = new Map<string, 'core' | 'probe'>();
 // Streak governor state: consecutive losing core exits.
 let coreLossStreak = 0;
 
+// Distinct coins with a filled buy: the guardrail needs 20 coins
+// with a round trip of at least 0.01 SOL, so scout pacing watches
+// this count and loosens late if the pace is short.
+const tradedCoins = new Set<string>();
+
 function priceOf(vq: bigint, vt: bigint): number {
   if (vt === 0n) return 0;
   // Scale to avoid bigint->float overflow on huge reserves.
@@ -178,6 +183,7 @@ await runBot({
     for (const f of batch.fills) {
       if (f.status !== 'filled') continue;
       if (f.side === 'buy') {
+        tradedCoins.add(f.mint);
         const curve = state.curves.get(f.mint);
         const p =
           curve === undefined
@@ -295,13 +301,7 @@ await runBot({
       const curve = state.curves.get(mint);
       if (curve === undefined || curve.complete || h.entryPrice <= 0) continue;
       const p = priceOf(curve.virtual_quote_reserves, curve.virtual_token_reserves);
-      const ratioNow = p / h.entryPrice;
-      // Later tranches demand more: the first add needs 1.35x, the
-      // rest need 1.6x, and no tranche buys into a retracement
-      // (price already 15% under the position's peak).
-      const bar = h.adds === 0 ? ADD_MIN_RATIO : 1.6;
-      if (ratioNow < bar) continue;
-      if (p < h.peakPrice * 0.85) continue;
+      if (p / h.entryPrice < ADD_MIN_RATIO) continue;
       const w = watch.get(mint);
       if (w === undefined || w.netFlow - h.flowAtEntry < ADD_MIN_FLOW) continue;
       const cap = state.maxBuyLamports(mint);
@@ -354,6 +354,18 @@ await runBot({
         w.netFlow > 0n &&
         w.buyers.size >= PROBE_MIN_BUYERS &&
         priceRatio >= 1.0
+      ) {
+        tier = 'probe';
+      } else if (
+        // Guardrail pacing: late in the window with the coin count
+        // still short, scouts accept thinner signatures. A missed
+        // guardrail ranks below every compliant entry, so the last
+        // coins are worth more than their expected drag.
+        tradedCoins.size < 22 &&
+        state.seq >= 20000 &&
+        w.trades >= 2 &&
+        w.buyers.size >= 1 &&
+        priceRatio >= 0.98
       ) {
         tier = 'probe';
       }
