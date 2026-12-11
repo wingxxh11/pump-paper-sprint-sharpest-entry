@@ -243,12 +243,17 @@ await runBot({
         sellHalf = true;
       } else if (peakRatio >= TRAIL_ARM_RATIO && p <= h.peakPrice * TRAIL_KEEP) {
         sellAll = true;
-      } else if (
-        ratio <= DEATH_PRICE_RATIO &&
-        tradesSince >= DEATH_MIN_TRADES &&
-        w !== undefined &&
-        w.netFlow < 0n
-      ) {
+      } else if (ratio <= 0.55 && tradesSince >= 20) {
+        // Deep sustained underwater is death; cumulative flow since
+        // create is the wrong gauge (it stays positive on old buys
+        // long after the coin is dead).
+        sellAll = true;
+      } else if (h.tier === 'core' && tradesSince >= 60 && ratio < 1.1) {
+        // Core stagnation: a core position that has had 60 trades
+        // since entry and still has not run is occupying a slot a
+        // fresh candidate needs. The slow-burn winners this bot is
+        // built to hold recover their flow within the first dozen
+        // trades; 60 flat trades is a different animal.
         sellAll = true;
       } else if (
         h.tier === 'probe' &&
