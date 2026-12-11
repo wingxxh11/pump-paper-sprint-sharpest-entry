@@ -50,8 +50,9 @@ const CORE_MIN_TRADES = 6;
 const CORE_MIN_BUYERS = 3;
 const CORE_MIN_BUY_SHARE = 0.6;
 const CORE_MIN_PRICE_RATIO = 1.05;
-const PROBE_MIN_TRADES = 4;
+const PROBE_MIN_TRADES = 3;
 const PROBE_MIN_BUYERS = 2;
+const PROBE_MAX_SEQ_AGE = 2500; // batches a scout may sit without running
 const DECIDE_BY_TRADES = 40; // stop considering a coin after this many trades
 
 // Exit thresholds.
@@ -68,8 +69,8 @@ const SELL_SLIPPAGE_BPS = 5000;
 // The add bar is deliberately high (1.45x plus real flow since
 // entry): a coin that merely spiked to 1.3x and faded must not
 // collect tranches on the way down.
-const ADD_MIN_RATIO = 1.45; // price vs entry
-const ADD_MIN_FLOW = (SOL * 30n) / 100n; // net SOL flow since entry
+const ADD_MIN_RATIO = 1.35; // price vs entry
+const ADD_MIN_FLOW = (SOL * 20n) / 100n; // net SOL flow since entry
 const ADD_MAX_COUNT = 3;
 const ADD_MAX_COST = (SOL * 90n) / 100n; // 0.9 SOL total cost cap
 
@@ -93,6 +94,7 @@ interface Held {
   cost: bigint;
   adds: number;
   flowAtEntry: bigint;
+  seqAtEntry: number;
 }
 
 const watch = new Map<string, CoinWatch>();
@@ -188,6 +190,7 @@ await runBot({
             cost: BigInt(f.quote_lamports),
             adds: 0,
             flowAtEntry: watch.get(f.mint)?.netFlow ?? 0n,
+            seqAtEntry: state.seq,
           });
         } else {
           prev.cost += BigInt(f.quote_lamports);
@@ -247,7 +250,11 @@ await runBot({
         w.netFlow < 0n
       ) {
         sellAll = true;
-      } else if (h.tier === 'probe' && tradesSince >= 10 && ratio < 1.2) {
+      } else if (
+        h.tier === 'probe' &&
+        ratio < 1.2 &&
+        (tradesSince >= 10 || state.seq - h.seqAtEntry >= PROBE_MAX_SEQ_AGE)
+      ) {
         // Scouts rotate fast: slot throughput feeds the 20-coin
         // guardrail, and a scout's job is scouting, not holding. A
         // scout at >= 1.2x has found something real and rides the
@@ -338,7 +345,7 @@ await runBot({
         w.trades >= PROBE_MIN_TRADES &&
         w.netFlow > 0n &&
         w.buyers.size >= PROBE_MIN_BUYERS &&
-        priceRatio >= 1.02
+        priceRatio >= 1.0
       ) {
         tier = 'probe';
       }
