@@ -56,8 +56,8 @@ const CORE_MIN_BUY_SHARE = 0.6;
 const CORE_MIN_PRICE_RATIO = 1.05;
 const PROBE_MIN_TRADES = 3;
 const PROBE_MIN_BUYERS = 2;
-const PROBE_MAX_SEQ_AGE = 1800; // batches a scout may sit without running
-const DECIDE_BY_TRADES = 40; // stop considering a coin after this many trades
+const PROBE_MAX_SEQ_AGE = 1400; // batches a scout may sit without running
+const DECIDE_BY_TRADES = 80; // stop considering a coin after this many trades
 
 // Exit thresholds.
 const TP1_RATIO = 2.5; // sell half
@@ -255,7 +255,7 @@ await runBot({
       } else if (
         h.tier === 'probe' &&
         ratio < 1.2 &&
-        (tradesSince >= 10 || state.seq - h.seqAtEntry >= PROBE_MAX_SEQ_AGE)
+        (tradesSince >= 8 || state.seq - h.seqAtEntry >= PROBE_MAX_SEQ_AGE)
       ) {
         // Scouts rotate fast: slot throughput feeds the 20-coin
         // guardrail, and a scout's job is scouting, not holding. A
@@ -295,7 +295,13 @@ await runBot({
       const curve = state.curves.get(mint);
       if (curve === undefined || curve.complete || h.entryPrice <= 0) continue;
       const p = priceOf(curve.virtual_quote_reserves, curve.virtual_token_reserves);
-      if (p / h.entryPrice < ADD_MIN_RATIO) continue;
+      const ratioNow = p / h.entryPrice;
+      // Later tranches demand more: the first add needs 1.35x, the
+      // rest need 1.6x, and no tranche buys into a retracement
+      // (price already 15% under the position's peak).
+      const bar = h.adds === 0 ? ADD_MIN_RATIO : 1.6;
+      if (ratioNow < bar) continue;
+      if (p < h.peakPrice * 0.85) continue;
       const w = watch.get(mint);
       if (w === undefined || w.netFlow - h.flowAtEntry < ADD_MIN_FLOW) continue;
       const cap = state.maxBuyLamports(mint);
