@@ -38,13 +38,13 @@ const PROBE_STAKE = (SOL * 75n) / 1000n; // 0.075 SOL
 const MIN_BUY = SOL / 100n; // 0.01 SOL guardrail floor
 
 // Entry signature thresholds.
-const CORE_MIN_TRADES = 6;
-const CORE_MIN_BUYERS = 3;
-const CORE_MIN_BUY_SHARE = 0.6;
-const CORE_MIN_PRICE_RATIO = 1.05;
-const PROBE_MIN_TRADES = 10;
+const CORE_MIN_TRADES = 5;
+const CORE_MIN_BUYERS = 2;
+const CORE_MIN_BUY_SHARE = 0.55;
+const CORE_MIN_PRICE_RATIO = 1.02;
+const PROBE_MIN_TRADES = 8;
 const PROBE_MIN_BUYERS = 2;
-const DECIDE_BY_TRADES = 40; // stop considering a coin after this many trades
+const DECIDE_BY_TRADES = 60; // stop considering a coin after this many trades
 
 // Exit thresholds.
 const TP1_RATIO = 2.5; // sell half
@@ -213,6 +213,11 @@ await runBot({
         w.netFlow < 0n
       ) {
         sellAll = true;
+      } else if (h.tier === 'probe' && tradesSince >= 30 && ratio < 0.8) {
+        // Probes are cheap scouts: a probe still underwater after 30
+        // trades frees its slot for a fresher coin. Core positions
+        // keep full dip tolerance; only probes rotate.
+        sellAll = true;
       }
 
       if (sellHalf) {
@@ -268,19 +273,22 @@ await runBot({
         w.trades >= PROBE_MIN_TRADES &&
         w.netFlow > 0n &&
         w.buyers.size >= PROBE_MIN_BUYERS &&
-        priceRatio >= 1.0
+        priceRatio >= 0.98
       ) {
         tier = 'probe';
       }
       if (tier === null) continue;
-      w.decided = true;
 
       const stake = tier === 'core' ? coreStakeNow() : PROBE_STAKE;
       const amount = cap < stake ? cap : stake;
+      // Do not mark decided until an order actually goes out: a coin
+      // whose size cap is still under the floor this batch may clear
+      // it a few trades later.
       if (amount < MIN_BUY) continue;
       if (slots <= 0) continue;
       if (buys.length + sells.length >= caps.max_orders_per_batch) break;
       if (free < amount + tx) continue;
+      w.decided = true;
       buys.push({
         side: 'buy',
         mint,
